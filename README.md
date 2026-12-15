@@ -31,7 +31,7 @@ Script **không** làm: tạo inbound VLESS, cài nginx, xin chứng chỉ. Ph�
 2. Mở tệp đó, bấm **Raw**, copy địa chỉ trên thanh trình duyệt. Dạng:
 
 ```
-https://raw.githubusercontent.com/KevinSamaVn/Kevin/refs/heads/main/neko-node-install.sh
+https://raw.githubusercontent.com/KevinSamaVn/neko-node/main/neko-node-install.sh
 ```
 
 (Nếu bạn để ở kho/thư mục khác thì dùng đúng địa chỉ Raw của bạn.)
@@ -69,7 +69,7 @@ Script sẽ hỏi lần lượt (mục 4). Làm theo màn hình là xong.
 ### Muốn xem script trước khi chạy
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/KevinSamaVn/Kevin/refs/heads/main/neko-node-install.sh -o neko-node-install.sh
+curl -fsSL https://raw.githubusercontent.com/KevinSamaVn/neko-node/main/neko-node-install.sh -o neko-node-install.sh
 less neko-node-install.sh
 bash neko-node-install.sh
 ```
