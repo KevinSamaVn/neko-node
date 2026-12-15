@@ -23,9 +23,9 @@
 set -u
 umask 022
 
-INSTALLER_VERSION="1.0.0"
-AGENT_VERSION="2.3"
-AGENT_SHA256="e8b5046fa854975438c301025af64d0b59bfe6278d50629e2839b29eb233bccf"
+INSTALLER_VERSION="1.1.0"
+AGENT_VERSION="2.4"
+AGENT_SHA256="aef1ec4bd1177faf206cbbac12fafee430e75dace0b4ae827b7c783cc8c734e3"
 PANEL_DEFAULT="https://panel.nekovpn.org"
 XRAY_INSTALL_URL="https://github.com/XTLS/Xray-install/raw/main/install-release.sh"
 
@@ -49,11 +49,13 @@ TS="$(date +%Y%m%d-%H%M%S)"
 emit_agent_py() {
 cat <<'NEKO_AGENT_PY_EOF'
 #!/usr/bin/env python3
-"""Neko Agent v2.3: đồng bộ UUID từ Neko Panel vào các inbound VLESS của node, tách theo gói (Việt Nam / Japan).
+"""Neko Agent v2.4: đồng bộ UUID từ Neko Panel vào các inbound VLESS của node, tách theo gói (Việt Nam / Japan).
 v2.2: bỏ qua IP của CDN (Cloudflare/CloudFront) và IP nội bộ khi đếm IP khách, báo về panel nếu nginx chưa chuyển IP thật.
 v2.3: phân biệt kết nối thật với kiểm tra mạng (Real Delay/HTTP check: đích là gstatic/generate_204...), IP chỉ kiểm tra
       mạng không tính là khách; bỏ qua IP của chính các node (khách kiểm tra qua tunnel của node khác);
-      kết nối thật đi qua CDN vẫn kích hoạt UUID; thêm lệnh chẩn đoán:  agent.py --diag [số giây]"""
+      kết nối thật đi qua CDN vẫn kích hoạt UUID; thêm lệnh chẩn đoán:  agent.py --diag [số giây]
+v2.4: báo về panel băng thông thực tế và số UUID đang kết nối của TỪNG cổng (inbound) để vẽ bảng thống kê theo cấu hình.
+      Cần Xray bật policy.system.statsInboundUplink/statsInboundDownlink (trình cài node tự bật)."""
 import os, sys, re, json, time, bisect, ipaddress, subprocess, tempfile, urllib.request, urllib.error
 
 PANEL_URL = os.environ.get("PANEL_URL", "").rstrip("/")
@@ -70,7 +72,7 @@ DRY = "--dry" in sys.argv
 CDN_CACHE = os.environ.get("CDN_CACHE", "/var/lib/neko-agent/cdn.json")
 CDN_REFRESH = 86400   # tải lại danh sách IP CDN mỗi ngày
 SELF_REFRESH = 3600   # dò lại IP công khai của chính node mỗi giờ
-VERSION = "2.3"
+VERSION = "2.4"
 
 # Máy chủ mà các app VPN/hệ điều hành dùng để KIỂM TRA mạng (Real Delay, HTTP check, captive portal...).
 # Kết nối tới các đích này không được tính là thiết bị đang dùng VPN. Thêm bớt bằng PROBE_HOSTS=a.com,b.com trong /etc/neko-agent.env
@@ -94,10 +96,14 @@ CF_DEFAULT = ["173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4
 MANAGED = re.compile(r"^[0-9a-f]{8}@neko$")
 LINE = re.compile(r"from (\S+) accepted (\S+)(?: \[([^\]]*)\])?.*?email: (\S+)")
 STAT = re.compile(r"^user>>>(.+?)>>>traffic>>>(uplink|downlink)$")
+INB = re.compile(r"^inbound>>>(.+?)>>>traffic>>>(uplink|downlink)$")
 
 pending_usage = {}   # email -> {"up": n, "down": n}, giữ lại cho tới khi gửi thành công
 pending_ips = {}     # email -> {ip: [kết nối thật, kết nối kiểm tra mạng]}
 pending_act = set()  # email có kết nối thật nhưng IP là của CDN/nội bộ (không đếm được IP)
+pending_inb = {}     # tag inbound -> {"up": n, "down": n}: băng thông thực tế của từng cổng, giữ lại tới khi gửi thành công
+pending_conn = {}    # tag inbound -> {email}: UUID có kết nối thật (không phải kiểm tra mạng) qua cổng đó
+inb_ok = False       # lần hỏi statsquery gần nhất có thấy bộ đếm của inbound không (policy.system.statsInbound*)
 self_ips = []        # IP công khai của chính node
 self_at = 0
 infra_tbl = {4: ([], []), 6: ([], [])}   # IP của các node (và IP admin bỏ qua) do panel gửi về
@@ -122,7 +128,7 @@ def xray(args, timeout=15):
 
 
 def http_get(url, timeout=20):
-    req = urllib.request.Request(url, headers={"User-Agent": "NekoAgent/2.3"})
+    req = urllib.request.Request(url, headers={"User-Agent": "NekoAgent/" + VERSION})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read().decode("utf-8", "ignore")
 
@@ -312,11 +318,13 @@ def read_log():
         r = parse_line(line)
         if not r:
             continue
-        ip, host, port, _tag, email = r
+        ip, host, port, tag, email = r
+        probe = is_probe(host, port)
+        if tag and not probe:               # UUID này đang dùng cổng này (kể cả khi đi qua CDN, không biết IP khách)
+            pending_conn.setdefault(tag, set()).add(email)
         k = ip_kind(ip)
         if k is None:
             continue
-        probe = is_probe(host, port)
         if k != "ok":                       # IP của CDN/nội bộ/node: không đếm IP, nhưng kết nối thật vẫn là khách đang dùng
             skipped[k] += 1
             if not probe:
@@ -329,7 +337,7 @@ def read_log():
 
 def read_stats():
     """Lấy lượng dùng và đặt bộ đếm của Xray về 0 (nhận phần chênh lệch)."""
-    global xray_ok
+    global xray_ok, inb_ok
     rc, out = xray(["statsquery", "--server=" + SERVER, "-reset"])
     xray_ok = (rc == 0)
     if rc != 0:
@@ -340,12 +348,22 @@ def read_stats():
     except Exception:
         log("statsquery tra ve du lieu la:", out.strip()[:200])
         return
+    seen_inb = False
     for s in stats:
-        m = STAT.match(s.get("name", ""))
+        name = s.get("name", "")
+        mi = INB.match(name)
+        if mi:                                  # băng thông của cả cổng (mọi UUID cộng lại)
+            seen_inb = True
+            if mi.group(1) != "api":
+                d = pending_inb.setdefault(mi.group(1), {"up": 0, "down": 0})
+                d["up" if mi.group(2) == "uplink" else "down"] += max(0, int(s.get("value", 0) or 0))
+            continue
+        m = STAT.match(name)
         if not m or not MANAGED.match(m.group(1)):
             continue
         d = pending_usage.setdefault(m.group(1), {"up": 0, "down": 0})
         d["up" if m.group(2) == "uplink" else "down"] += int(s.get("value", 0) or 0)
+    inb_ok = seen_inb
 
 
 def sysinfo():
@@ -379,12 +397,14 @@ def sync(tags):
                "ips": {k: sorted(v) for k, v in ips.items()}, "hits": hits,
                "probe": {k: sorted(v) for k, v in probe.items()}, "act": sorted(pending_act),
                "xray_ok": xray_ok, "mem": mem, "load": load,
-               "cdn": skipped["cdn"], "local": skipped["local"]}
+               "cdn": skipped["cdn"], "local": skipped["local"], "ver": VERSION, "inb": inb_ok,
+               "inb_usage": {t: v for t, v in pending_inb.items() if not tags or t in tags},
+               "conn": {t: sorted(v) for t, v in pending_conn.items() if not tags or t in tags}}
     if self_ips:
         payload["self_ips"] = self_ips
     body = json.dumps(payload).encode()
     req = urllib.request.Request(PANEL_URL + "/api/agent/sync", data=body, method="POST",
-                                 headers={"Content-Type": "application/json", "User-Agent": "NekoAgent/2.3",
+                                 headers={"Content-Type": "application/json", "User-Agent": "NekoAgent/" + VERSION,
                                           "Authorization": "Bearer " + TOKEN})
     try:
         with urllib.request.urlopen(req, timeout=20) as r:
@@ -396,6 +416,9 @@ def sync(tags):
     pending_usage.clear()
     pending_ips.clear()
     pending_act.clear()
+    if tags:                         # nếu chưa đọc được danh sách cổng thì giữ lại, gửi ở lần sau
+        pending_inb.clear()
+    pending_conn.clear()
     if skipped["cdn"] or skipped["local"]:
         log("bo qua IP khong phai cua khach: CDN=%d, noi bo=%d (kiem tra nginx co chuyen IP that cho Xray)" % (skipped["cdn"], skipped["local"]))
     if skipped["infra"] or skipped["probe"]:
@@ -469,7 +492,7 @@ def cycle():
     read_log()
     read_stats()
     ibs = inbounds()
-    res = sync(sorted(ibs) if ibs else [])
+    res = sync(list(ibs) if ibs else [])     # đúng thứ tự trong file cấu hình Xray
     if res is None:
         return                      # panel không liên lạc được: giữ nguyên, không gỡ gì
     desired, tiers = res
@@ -661,6 +684,12 @@ if not (lv0.get("statsUserUplink") and lv0.get("statsUserDownlink")):
     changes.append("Bật thống kê lưu lượng theo từng UUID (policy)")
 levels["0"] = lv0
 pol["levels"] = levels
+system = pol.get("system") if isinstance(pol.get("system"), dict) else {}
+if not (system.get("statsInboundUplink") and system.get("statsInboundDownlink")):
+    system["statsInboundUplink"] = True
+    system["statsInboundDownlink"] = True
+    changes.append("Bật thống kê lưu lượng theo từng cổng/inbound (policy.system) cho bảng thống kê cấu hình trên panel")
+pol["system"] = system
 c["policy"] = pol
 
 # --- API (agent dùng API này để thêm/gỡ UUID và đọc lưu lượng) ---
@@ -1437,8 +1466,9 @@ EOF
   if [ "$CHECK_ONLY" != 1 ]; then
     printf '\n  %sViệc cần làm tiếp trong panel (%s):%s\n' "$CB" "$PANEL" "$C0"
     printf '   1) Tab VPS: chờ 10-15 giây sẽ thấy node "%s" hiện lên.\n' "$NODE"
-    printf '   2) Chạm vào node > Cài đặt node: gán TỪNG cổng (inbound) vào gói Việt Nam hoặc Japan.\n'
-    printf '   3) UUID có danh sách node rỗng tự có trên node mới; UUID đã tick node cụ thể thì tick thêm "%s".\n' "$NODE"
+    printf '   2) Chạm vào node > "Phân loại cấu hình": đặt tên VPS và chọn VN / JP / Cả hai / Tắt cho TỪNG cấu hình.\n'
+    printf '      Node MỚI chưa phát cho UUID nào cho tới khi bạn phân loại xong.\n'
+    printf '   3) Lưu xong, mọi UUID của gói tương ứng (kể cả UUID đã kích hoạt) tự nhận cấu hình sau vài giây, không cần tick node.\n'
     printf '   4) Thêm dòng cấu hình vless của node này vào file GitHub (neko-config-vn / neko-config-jp).\n'
     printf '\n  Chạy lại script bất cứ lúc nào để cập nhật; thêm --check để chỉ kiểm tra; --uninstall để gỡ.\n'
   fi
